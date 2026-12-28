@@ -1,0 +1,155 @@
+{
+  "schema_version": 1,
+  "metahub_id": "org.universo.collections",
+  "revision": "1.0.0",
+  "default_locale": "ru",
+  "presets": [
+    {
+      "id": "coins",
+      "labels": {
+        "en": "Coins",
+        "ru": "Монеты"
+      },
+      "fields": [
+        {
+          "id": "name",
+          "type": "text",
+          "labels": {
+            "en": "Name",
+            "ru": "Название"
+          },
+          "required": true,
+          "searchable": true
+        },
+        {
+          "id": "year",
+          "type": "integer",
+          "labels": {
+            "en": "Year",
+            "ru": "Год"
+          },
+          "required": false,
+          "searchable": false
+        },
+        {
+          "id": "notes",
+          "type": "multiline",
+          "labels": {
+            "en": "Notes",
+            "ru": "Заметки"
+          },
+          "required": false,
+          "searchable": true
+        },
+        {
+          "id": "photos",
+          "type": "images",
+          "labels": {
+            "en": "Photos",
+            "ru": "Фотографии"
+          },
+          "required": false,
+          "searchable": false
+        }
+      ]
+    },
+    {
+      "id": "banknotes",
+      "labels": {
+        "en": "Banknotes",
+        "ru": "Боны"
+      },
+      "fields": [
+        {
+          "id": "name",
+          "type": "text",
+          "labels": {
+            "en": "Name",
+            "ru": "Название"
+          },
+          "required": true,
+          "searchable": true
+        },
+        {
+          "id": "year",
+          "type": "integer",
+          "labels": {
+            "en": "Year",
+            "ru": "Год"
+          },
+          "required": false,
+          "searchable": false
+        },
+        {
+          "id": "notes",
+          "type": "multiline",
+          "labels": {
+            "en": "Notes",
+            "ru": "Заметки"
+          },
+          "required": false,
+          "searchable": true
+        },
+        {
+          "id": "photos",
+          "type": "images",
+          "labels": {
+            "en": "Photos",
+            "ru": "Фотографии"
+          },
+          "required": false,
+          "searchable": false
+        }
+      ]
+    },
+    {
+      "id": "stamps",
+      "labels": {
+        "en": "Stamps",
+        "ru": "Марки"
+      },
+      "fields": [
+        {
+          "id": "name",
+          "type": "text",
+          "labels": {
+            "en": "Name",
+            "ru": "Название"
+          },
+          "required": true,
+          "searchable": true
+        },
+        {
+          "id": "year",
+          "type": "integer",
+          "labels": {
+            "en": "Year",
+            "ru": "Год"
+          },
+          "required": false,
+          "searchable": false
+        },
+        {
+          "id": "notes",
+          "type": "multiline",
+          "labels": {
+            "en": "Notes",
+            "ru": "Заметки"
+          },
+          "required": false,
+          "searchable": true
+        },
+        {
+          "id": "photos",
+          "type": "images",
+          "labels": {
+            "en": "Photos",
+            "ru": "Фотографии"
+          },
+          "required": false,
+          "searchable": false
+        }
+      ]
+    }
+  ]
+}

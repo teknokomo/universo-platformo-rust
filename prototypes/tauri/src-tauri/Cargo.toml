@@ -1,0 +1,18 @@
+[package]
+name = "universo-platformo-collections"
+version = "0.1.0"
+description = "Tauri desktop application for the Universo Platformo Collections MVP"
+edition = "2021"
+
+[lib]
+name = "universo_platformo_collections_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+universo-collections-runtime = { path = "../../../crates/collections-runtime" }
+universo-distribution-package = { path = "../../../crates/distribution-package" }
+serde_json = "1"
