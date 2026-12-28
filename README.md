@@ -39,12 +39,12 @@ Run the Linux native UI smoke scenario (package installation/rejection, built-in
 
 ```sh
 cd prototypes/tauri
-sudo apt install webkitgtk-webdriver
+sudo apt install webkitgtk-webdriver xvfb xauth
 cargo install tauri-driver --locked
 pnpm test:e2e:linux
 ```
 
-The test uses the installed `WebKitWebDriver` and an isolated temporary app-data/download directory, which it removes after a successful run. On Ubuntu 26.04 the package is `webkitgtk-webdriver`; an interactive desktop session is required.
+The test uses `WebKitWebDriver` and an isolated temporary app-data/download directory, which it removes after a successful run. It opens the native application on a virtual X display, so it does not show a window on your desktop. For interactive debugging on your desktop, run `pnpm test:e2e:linux:visible`.
 
 To cross-build the Windows NSIS installer from Linux (the result still requires a Windows 10 test):
 

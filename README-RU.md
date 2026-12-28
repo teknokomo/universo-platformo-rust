@@ -39,12 +39,12 @@ pnpm dev
 
 ```sh
 cd prototypes/tauri
-sudo apt install webkitgtk-webdriver
+sudo apt install webkitgtk-webdriver xvfb xauth
 cargo install tauri-driver --locked
 pnpm test:e2e:linux
 ```
 
-Тест использует установленный `WebKitWebDriver` и отдельный временный каталог данных/загрузок; после успешного прогона он удаляется. В Ubuntu 26.04 пакет называется `webkitgtk-webdriver`; нужна активная графическая сессия.
+Тест использует `WebKitWebDriver` и отдельный временный каталог данных и загрузок; после успешного прогона каталог удаляется. Нативное приложение открывается на виртуальном X-дисплее, поэтому окно не появляется на рабочем столе. Для отладки с видимым окном запустите `pnpm test:e2e:linux:visible`.
 
 Для кросс-сборки Windows NSIS installer из Linux (результат всё равно нужно проверить на Windows 10):
 

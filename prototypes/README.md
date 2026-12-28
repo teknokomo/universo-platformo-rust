@@ -24,7 +24,7 @@ pnpm tauri dev
 
 `pnpm build` type-checks TypeScript and bundles the browser UI. A successful browser build or preview does **not** prove the native desktop target; the Tauri Rust host also requires the target OS's WebView and native development libraries.
 
-`pnpm install` passes with `pnpm-workspace.yaml` allowing `esbuild` and explicitly denying the unused optional `edgedriver`/`geckodriver` scripts. `pnpm test:e2e:linux` builds and drives the native app through collection, photo, search, backup/restore and restart checks; it requires `tauri-driver`, `WebKitWebDriver`, and an interactive Linux display.
+`pnpm install` passes with `pnpm-workspace.yaml` allowing `esbuild` and explicitly denying the unused optional `edgedriver`/`geckodriver` scripts. `pnpm test:e2e:linux` builds and drives the native app through collection, photo, search, backup/restore and restart checks. It requires `tauri-driver`, `WebKitWebDriver`, `xvfb`, and `xauth`, and runs on a virtual X display. Use `pnpm test:e2e:linux:visible` to debug on an interactive desktop.
 
 `benchmark.html` is a second Vite entry for the isolated 10,000-row UI comparison. It uses the same JSONL fixture as Dioxus and provides search, kind filtering, a transient item form, and multi-image filename selection. It is not the persistent catalog application.
 

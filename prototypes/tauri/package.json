@@ -9,7 +9,8 @@
     "tauri:dev": "tauri dev",
     "tauri:build": "tauri build --no-bundle",
     "tauri:bundle:linux": "tauri build --bundles deb",
-    "test:e2e:linux": "pnpm tauri:build && node tests/native-smoke.mjs",
+    "test:e2e:linux": "pnpm tauri:build && env -u WAYLAND_DISPLAY GDK_BACKEND=x11 xvfb-run -a node tests/native-smoke.mjs",
+    "test:e2e:linux:visible": "pnpm tauri:build && node tests/native-smoke.mjs",
     "tauri:build:windows": "tauri build --runner cargo-xwin --target x86_64-pc-windows-msvc --bundles nsis",
     "tauri": "tauri"
   },
