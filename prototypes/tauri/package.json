@@ -1,0 +1,25 @@
+{
+  "name": "universo-platformo-collections",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": {
+    "dev": "vite --host 127.0.0.1 --port 5173 --strictPort",
+    "build": "tsc --noEmit && vite build",
+    "tauri:dev": "tauri dev",
+    "tauri:build": "tauri build --no-bundle",
+    "tauri:bundle:linux": "tauri build --bundles deb",
+    "test:e2e:linux": "pnpm tauri:build && node tests/native-smoke.mjs",
+    "tauri:build:windows": "tauri build --runner cargo-xwin --target x86_64-pc-windows-msvc --bundles nsis",
+    "tauri": "tauri"
+  },
+  "dependencies": {
+    "@tauri-apps/api": "^2.9.0"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2.9.0",
+    "typescript": "^5.9.3",
+    "vite": "^7.1.12",
+    "webdriverio": "^9.32.0"
+  }
+}

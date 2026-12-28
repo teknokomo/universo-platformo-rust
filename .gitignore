@@ -1,0 +1,10 @@
+/target/
+/crates/**/target/
+/node_modules/
+/dist/
+/prototypes/**/src-tauri/target/
+/prototypes/**/target/
+/prototypes/**/dist/
+/prototypes/**/node_modules/
+/prototypes/**/src-tauri/gen/schemas/
+*.upbackup
