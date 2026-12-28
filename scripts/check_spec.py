@@ -57,6 +57,16 @@ def main() -> None:
     scenario_headings = re.findall(r"(?m)^## (SCN-COLL-\d{3}) — ", scenarios)
     if len(scenario_headings) != len(set(scenario_headings)) or set(scenario_headings) != scenario_ids:
         fail("scenario headings are duplicate or malformed")
+    for path, document in ((SPEC, spec), (SPEC_RU, spec_ru)):
+        refs = ids(SCN, document, "SCN-COLL-")
+        for start, end in re.findall(
+            r"`SCN-COLL-(\d{3})`(?: through |–)`SCN-COLL-(\d{3})`", document
+        ):
+            if int(start) > int(end):
+                fail(f"{path.name} has a reversed scenario range")
+            refs.update(f"SCN-COLL-{index:03d}" for index in range(int(start), int(end) + 1))
+        if refs != scenario_ids:
+            fail(f"{path.name} scenario references differ from the accepted scenarios")
     task_ids = ids(TASK, tasks, "TASK-COLL-")
     if len(task_ids) != 12:
         fail(f"expected 12 collections tasks, found {len(task_ids)}")

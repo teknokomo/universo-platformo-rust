@@ -184,20 +184,35 @@ async function readPreviewSnapshot(): Promise<CatalogSnapshot> {
   return stored?.snapshot ?? freshSnapshot();
 }
 
-async function writePreviewSnapshot(snapshot: CatalogSnapshot): Promise<void> {
-  const database = await openDatabase();
-  const transaction = database.transaction("state", "readwrite");
-  transaction.objectStore("state").put({ key: stateKey, snapshot });
-  await transactionDone(transaction);
-}
-
 async function updatePreview(
   updater: (snapshot: CatalogSnapshot) => CatalogSnapshot,
 ): Promise<CatalogSnapshot> {
-  const current = await readPreviewSnapshot();
-  const next = updater(structuredClone(current));
-  await writePreviewSnapshot(next);
-  return next;
+  const database = await openDatabase();
+  return new Promise((resolve, reject) => {
+    const transaction = database.transaction("state", "readwrite");
+    const store = transaction.objectStore("state");
+    const request = store.get(stateKey);
+    let next: CatalogSnapshot;
+    transaction.oncomplete = () => resolve(next);
+    transaction.onabort = () => reject(transaction.error ?? new Error("Запись каталога отменена"));
+    request.onsuccess = () => {
+      try {
+        next = updater(request.result?.snapshot ?? freshSnapshot());
+        store.put({ key: stateKey, snapshot: next });
+      } catch (error) {
+        reject(error);
+        transaction.abort();
+      }
+    };
+  });
+}
+
+function collectionName(name: string): string {
+  const trimmed = name.trim();
+  if (!trimmed || [...trimmed].length > 128) {
+    throw new Error("Название коллекции должно содержать от 1 до 128 символов");
+  }
+  return trimmed;
 }
 
 function newId(prefix: string): string {
@@ -314,8 +329,11 @@ export async function addCollection(name: string, presetId: string): Promise<Col
   if (isDesktop) {
     return invoke<Collection>("add_collection", { name, presetId });
   }
-  const collection = { id: newId("collection"), name: name.trim(), preset_id: presetId };
+  const collection = { id: newId("collection"), name: collectionName(name), preset_id: presetId };
   await updatePreview((snapshot) => {
+    if (!snapshot.metahub.presets.some((preset) => preset.id === presetId)) {
+      throw new Error("Пресет коллекции отсутствует в активном метахабе");
+    }
     snapshot.user_data.collections.push(collection);
     return snapshot;
   });
@@ -328,7 +346,7 @@ export async function renameCollection(collectionId: string, name: string): Prom
   await updatePreview((snapshot) => {
     const collection = snapshot.user_data.collections.find((item) => item.id === collectionId);
     if (!collection) throw new Error("Коллекция не найдена");
-    collection.name = name.trim();
+    collection.name = collectionName(name);
     updated = collection;
     return snapshot;
   });
@@ -368,22 +386,17 @@ export async function saveSpecimen(
   if (isDesktop) {
     return invoke<Specimen>("save_specimen", { specimenId, collectionId, values, photos });
   }
-  const snapshot = await readPreviewSnapshot();
-  const collection = validateDraft(snapshot, collectionId, values, photos);
-  const specimen: Specimen = {
-    id: specimenId ?? newId("specimen"),
-    collection_id: collection.id,
-    preset_id: collection.preset_id,
-    values,
-    photos,
-  };
-  await updatePreview((next) => {
+  const id = specimenId ?? newId("specimen");
+  const snapshot = await updatePreview((next) => {
+    const collection = validateDraft(next, collectionId, values, photos);
+    const specimen: Specimen = { id, collection_id: collection.id, preset_id: collection.preset_id, values, photos };
     const index = next.user_data.specimens.findIndex((item) => item.id === specimen.id);
     if (index >= 0) next.user_data.specimens[index] = specimen;
-    else next.user_data.specimens.push(specimen);
+    else if (specimenId === null) next.user_data.specimens.push(specimen);
+    else throw new Error("Предмет не найден");
     return next;
   });
-  return specimen;
+  return snapshot.user_data.specimens.find((item) => item.id === id)!;
 }
 
 export async function deleteSpecimen(specimenId: string): Promise<void> {
@@ -433,7 +446,7 @@ export async function saveBackup(): Promise<string> {
 
 export async function restoreBackup(bytes: Uint8Array): Promise<CatalogSnapshot> {
   if (isDesktop) {
-    return invoke<CatalogSnapshot>("restore_backup", { bytes: Array.from(bytes) });
+    return invoke<CatalogSnapshot>("restore_backup", bytes);
   }
   let parsed: {
     format?: string;
@@ -446,28 +459,63 @@ export async function restoreBackup(bytes: Uint8Array): Promise<CatalogSnapshot>
   } catch {
     throw new Error("Выбранный файл не является корректной резервной копией браузерного preview");
   }
-  const current = await readPreviewSnapshot();
+  const current = freshSnapshot();
   if (
-    parsed.format !== previewBackupFormat ||
+    parsed?.format !== previewBackupFormat ||
     parsed.schema_version !== 1 ||
     !parsed.snapshot ||
-    parsed.snapshot.install_state.active_application_id !==
+    parsed.snapshot.install_state?.active_application_id !==
       current.install_state.active_application_id ||
-    parsed.snapshot.metahub.metahub_id !== current.metahub.metahub_id ||
+    parsed.snapshot.metahub?.metahub_id !== current.metahub.metahub_id ||
     parsed.snapshot.metahub.revision !== current.metahub.revision ||
     !Array.isArray(parsed.media)
   ) {
     throw new Error("Резервная копия preview несовместима с активным приложением");
   }
+  const data = parsed.snapshot.user_data;
+  const invalidCatalog = () => new Error("Резервная копия содержит некорректные данные каталога");
+  if (data?.schema_version !== 1 || !Array.isArray(data.collections) || !Array.isArray(data.specimens)) {
+    throw invalidCatalog();
+  }
+  const collections = new Set<string>();
+  for (const item of data.collections) {
+    if (typeof item?.id !== "string" || !item.id || collections.has(item.id)
+      || typeof item.name !== "string" || collectionName(item.name) !== item.name
+      || !current.metahub.presets.some((preset) => preset.id === item.preset_id)) {
+      throw invalidCatalog();
+    }
+    collections.add(item.id);
+  }
+  current.user_data = data;
+  const specimens = new Set<string>();
+  for (const item of data.specimens) {
+    if (typeof item?.id !== "string" || !item.id || specimens.has(item.id)
+      || !item.values || typeof item.values !== "object" || Array.isArray(item.values)
+      || !Array.isArray(item.photos) || item.photos.some((photo) => (
+        typeof photo?.id !== "string" || !/^[a-f0-9]{64}$/.test(photo.id)
+        || typeof photo.name !== "string" || !photo.name
+        || !["image/jpeg", "image/png", "image/webp", "image/gif"].includes(photo.mime_type)
+      ))) {
+      throw invalidCatalog();
+    }
+    const collection = validateDraft(current, item.collection_id, item.values, item.photos);
+    if (collection.preset_id !== item.preset_id) throw invalidCatalog();
+    specimens.add(item.id);
+  }
+  if (parsed.media.some((item) => typeof item?.id !== "string" || typeof item.bytes !== "string")) {
+    throw invalidCatalog();
+  }
   const expectedPhotoIds = new Set(
     parsed.snapshot.user_data.specimens.flatMap((item) => item.photos.map((photo) => photo.id)),
   );
   const mediaIds = new Set(parsed.media.map((item) => item.id));
-  if (expectedPhotoIds.size !== mediaIds.size || [...expectedPhotoIds].some((id) => !mediaIds.has(id))) {
+  if (expectedPhotoIds.size !== parsed.media.length || expectedPhotoIds.size !== mediaIds.size
+    || [...expectedPhotoIds].some((id) => !mediaIds.has(id))) {
     throw new Error("Резервная копия не содержит все фото записей");
   }
   const decoded = parsed.media.map((item) => ({ id: item.id, bytes: fromBase64(item.bytes) }));
   for (const media of decoded) {
+    if (!media.bytes.length || media.bytes.length > 25 * 1024 * 1024) throw invalidCatalog();
     const hash = new Uint8Array(
       await crypto.subtle.digest("SHA-256", media.bytes.slice().buffer as ArrayBuffer),
     );
@@ -478,9 +526,9 @@ export async function restoreBackup(bytes: Uint8Array): Promise<CatalogSnapshot>
   const transaction = database.transaction(["media", "state"], "readwrite");
   const mediaStore = transaction.objectStore("media");
   for (const media of decoded) mediaStore.put({ id: media.id, bytes: Array.from(media.bytes) });
-  transaction.objectStore("state").put({ key: stateKey, snapshot: parsed.snapshot });
+  transaction.objectStore("state").put({ key: stateKey, snapshot: current });
   await transactionDone(transaction);
-  return parsed.snapshot;
+  return current;
 }
 
 export async function installPackage(bytes: Uint8Array): Promise<string> {

@@ -341,6 +341,7 @@ pub fn validate_package_archive(bytes: &[u8]) -> Result<ValidatedPackage, Packag
             archive.len()
         )));
     }
+    validate_zip_directory_count(bytes, archive.central_directory_start(), archive.len())?;
 
     let manifest_bytes = {
         let mut file = archive
@@ -560,6 +561,13 @@ fn validate_application_descriptor(
     let Some(application) = &manifest.application else {
         return Ok(());
     };
+    validate_application_labels(application, metahub)
+}
+
+pub fn validate_application_labels(
+    application: &ApplicationDescriptor,
+    metahub: &MetahubManifest,
+) -> Result<(), PackageError> {
     if application.labels.is_empty()
         || application.labels.len() > universo_metahub_contract::MAX_LABELS_PER_OBJECT
         || !application.labels.contains_key(&metahub.default_locale)
@@ -573,6 +581,34 @@ fn validate_application_descriptor(
         {
             return Err(PackageError::InvalidApplicationLabels);
         }
+    }
+    Ok(())
+}
+
+/// Check the physical entries, since the zip reader indexes them by name.
+pub fn validate_zip_directory_count(
+    bytes: &[u8],
+    offset: u64,
+    expected: usize,
+) -> Result<(), PackageError> {
+    let invalid =
+        || PackageError::InvalidArchive("unexpected ZIP central directory entries".to_owned());
+    let mut directory = bytes
+        .get(usize::try_from(offset).map_err(|_| invalid())?..)
+        .ok_or_else(invalid)?;
+    for _ in 0..expected {
+        let header = directory.get(..46).ok_or_else(invalid)?;
+        if !header.starts_with(b"PK\x01\x02") {
+            return Err(invalid());
+        }
+        let trailing_bytes: usize = header[28..34]
+            .chunks_exact(2)
+            .map(|pair| usize::from(u16::from_le_bytes([pair[0], pair[1]])))
+            .sum();
+        directory = directory.get(46 + trailing_bytes..).ok_or_else(invalid)?;
+    }
+    if !directory.starts_with(b"PK\x05\x06") && !directory.starts_with(b"PK\x06\x06") {
+        return Err(invalid());
     }
     Ok(())
 }
@@ -1046,4 +1082,18 @@ mod tests {
             PackageError::InvalidApplicationLabels
         );
     }
+}
+#[test]
+fn central_directory_count_includes_every_physical_entry() {
+    let mut header = [0; 46];
+    header[..4].copy_from_slice(b"PK\x01\x02");
+    header[28..30].copy_from_slice(&4_u16.to_le_bytes());
+    let mut directory = Vec::new();
+    for _ in 0..2 {
+        directory.extend_from_slice(&header);
+        directory.extend_from_slice(b"same");
+    }
+    directory.extend_from_slice(b"PK\x05\x06");
+    assert!(validate_zip_directory_count(&directory, 0, 2).is_ok());
+    assert!(validate_zip_directory_count(&directory, 0, 1).is_err());
 }

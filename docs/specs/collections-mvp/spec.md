@@ -50,6 +50,8 @@ The user SHALL be able to search records by documented text fields and filter by
 
 The user SHALL be able to create a portable backup containing a consistent data snapshot, required owned media, and manifest identifying runtime and active metahub revisions. Restore SHALL validate the complete archive and its checksums before activation. Restore failure SHALL not replace existing data. Backup and distribution package formats SHALL remain distinct.
 
+The desktop backup SHALL include the exact active declarative metahub and its application descriptor. Restore SHALL activate them with the data snapshot in one catalog commit and SHALL reject conflicting content for an already registered immutable revision. Catalog writes SHALL stay within the bounds of the portable backup format.
+
 ## REQ-COLL-012 — Acceptance evidence
 
 Release acceptance SHALL include the same scenario set on the agreed Windows and Ubuntu target images. It SHALL record image/version/architecture, WebView2 availability and install mode where applicable, native dependency state, build and launch observations, and results of restart, backup, restore, keyboard, Cyrillic, and overflow checks. A browser-only run SHALL not be represented as native desktop acceptance.

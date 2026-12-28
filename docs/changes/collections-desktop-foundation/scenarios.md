@@ -70,9 +70,9 @@ Then results and filter semantics are deterministic, match the documented behavi
 
 Requirements: REQ-COLL-011
 
-Given a database containing records and two photos\
-When the user creates a backup, transfers it to the other supported OS, and restores it\
-Then the restored collection, records, photo contents, and active metahub revision match the verified backup; failed verification does not replace existing data.
+Given a catalog containing records and two photos under an updated metahub\
+When the user transfers and restores its backup on the other supported OS, including on a profile without that revision\
+Then records, both photo contents, and the exact active metahub match the backup; a conflicting immutable revision or failed verification leaves the current catalog intact.
 
 ## SCN-COLL-010 — Preserve user data while updating a model
 
@@ -94,7 +94,7 @@ Then focus order is usable, fields and actions have localized accessible names, 
 
 Requirements: REQ-COLL-006, REQ-COLL-009
 
-Given a UTF-8 v1 metahub document with unique preset/field IDs, a Russian default locale, English and Russian labels, and valid common fields\
+Given a UTF-8 v1 metahub document with coin, banknote, and stamp presets, unique preset/field IDs, a Russian default locale, English and Russian labels, and valid common fields\
 When the contract validator parses the document\
 Then it returns a typed descriptor preserving the three coin, banknote, and stamp presets and their declared fields without needing renderer-specific code.
 

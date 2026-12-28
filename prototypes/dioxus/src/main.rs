@@ -157,7 +157,14 @@ fn App() -> Element {
                 }
             }
             if show_form() {
-                dialog { class: "form-dialog", open: true, "aria-labelledby": "dialog-title",
+                dialog {
+                    id: "benchmark-dialog",
+                    class: "form-dialog",
+                    "aria-labelledby": "dialog-title",
+                    onmounted: move |_| {
+                        document::eval("document.getElementById('benchmark-dialog').showModal()");
+                    },
+                    oncancel: move |_| show_form.set(false),
                     form {
                         class: "form-content",
                         onsubmit: move |event| {

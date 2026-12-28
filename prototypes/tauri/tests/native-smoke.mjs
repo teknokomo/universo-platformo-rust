@@ -9,6 +9,7 @@ import {
   stat,
   writeFile,
 } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { deflateSync } from "node:zlib";
@@ -25,7 +26,7 @@ const executable =
     "release",
     "universo-platformo-collections",
   );
-const testRoot = await mkdtemp("/tmp/opencode/universo-collections-e2e-");
+const testRoot = await mkdtemp(path.join(tmpdir(), "universo-collections-e2e-"));
 const home = path.join(testRoot, "home");
 const downloads = path.join(home, "Downloads");
 const xdgData = path.join(testRoot, "data");
@@ -166,6 +167,20 @@ const extendedMetahubDocument = {
           searchable: true,
         },
         {
+          id: "year",
+          type: "text",
+          labels: { en: "Period", ru: "Период" },
+          required: true,
+          searchable: true,
+        },
+        {
+          id: "verified",
+          type: "boolean",
+          labels: { en: "Verified", ru: "Проверено" },
+          required: true,
+          searchable: true,
+        },
+        {
           id: "notes",
           type: "multiline",
           labels: { en: "Notes", ru: "Заметки" },
@@ -290,20 +305,21 @@ async function setInputFiles(selector, filePaths) {
   );
 }
 
-async function openPhotoViewer() {
-  await browser.$("#specimen-dialog .photo-preview-button").click();
+async function openPhotoViewer(index = 0, expectedColor = [35, 115, 82, 255]) {
+  const buttons = await browser.$$("#specimen-dialog .photo-preview-button");
+  await buttons[index].click();
   await waitUntil(
     async () =>
-      browser.execute(() => {
+      browser.execute((expected) => {
         const image = document.querySelector("#photo-viewer-image");
-        return (
-          image instanceof HTMLImageElement &&
-          !image.hidden &&
-          image.complete &&
-          image.naturalWidth === 8 &&
-          image.naturalHeight === 8
-        );
-      }),
+        if (!(image instanceof HTMLImageElement) || image.hidden || !image.complete ||
+            image.naturalWidth !== 8 || image.naturalHeight !== 8) return false;
+        const canvas = document.createElement("canvas");
+        const context = canvas.getContext("2d");
+        context.drawImage(image, 0, 0);
+        const actual = context.getImageData(0, 0, 1, 1).data;
+        return expected.every((channel, index) => channel === actual[index]);
+      }, expectedColor),
     "The desktop photo viewer did not render the uploaded image",
   );
   await browser.$("#close-photo-viewer").click();
@@ -311,6 +327,27 @@ async function openPhotoViewer() {
     async () => (await browser.$("#photo-viewer").getAttribute("open")) === null,
     "The photo viewer did not close",
   );
+}
+
+async function searchFor(query, expectedNames) {
+  await browser.execute((value) => {
+    const input = document.querySelector("#search");
+    input.value = value;
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+  }, query);
+  assert.deepEqual(
+    await browser.execute(() => Array.from(
+      document.querySelectorAll("#record-rows .record-name-cell button"),
+      (button) => button.textContent,
+    )),
+    expectedNames,
+  );
+}
+
+async function verifyBothPhotos() {
+  assert.equal((await browser.$$("#specimen-dialog .photo-preview-button")).length, 2);
+  await openPhotoViewer();
+  await openPhotoViewer(1, [192, 154, 78, 255]);
 }
 
 async function createSpecimen(name, notes, photos = []) {
@@ -388,6 +425,7 @@ async function verifyAdditionalPresetForm() {
   );
   await browser.$("#specimen-field-name").addValue("Custom preset fixture");
   await browser.$("#specimen-field-catalog-code").addValue("UP-CUSTOM-01");
+  await browser.$("#specimen-field-year").addValue("Начало XX века");
   await browser.$("#specimen-form button[type='submit']").click();
   await waitUntil(
     async () => (await browser.$("#record-rows").getText()).includes("UP-CUSTOM-01"),
@@ -396,6 +434,8 @@ async function verifyAdditionalPresetForm() {
 
   await browser.$('button[aria-label="Изменить предмет: Custom preset fixture"]').click();
   assert.equal(await browser.$("#specimen-field-catalog-code").getValue(), "UP-CUSTOM-01");
+  assert.equal(await browser.$("#specimen-field-year").getValue(), "Начало XX века");
+  assert.equal(await browser.$("#specimen-field-verified").isSelected(), false);
   await browser.keys(Key.Escape);
   await waitUntil(
     async () => (await browser.$("#specimen-dialog").getAttribute("open")) === null,
@@ -496,32 +536,12 @@ try {
   );
   logStep("verified the explicit delete/restore photo action");
 
-  await browser.execute((value) => {
-    const input = document.querySelector("#search");
-    if (!(input instanceof HTMLInputElement)) throw new Error("Search input is missing");
-    input.value = value;
-    input.dispatchEvent(new Event("input", { bubbles: true }));
-  }, "елка");
-  await waitUntil(
-    async () => countRows().then((count) => count === 1),
-    "Searching without ё did not find the Ё specimen",
-  );
-  await browser.execute((value) => {
-    const input = document.querySelector("#search");
-    if (!(input instanceof HTMLInputElement)) throw new Error("Search input is missing");
-    input.value = value;
-    input.dispatchEvent(new Event("input", { bubbles: true }));
-  }, "южный берег");
-  await waitUntil(
-    async () => countRows().then((count) => count === 1),
-    "Search did not include the specimen notes",
-  );
-  await browser.execute(() => {
-    const input = document.querySelector("#search");
-    if (!(input instanceof HTMLInputElement)) throw new Error("Search input is missing");
-    input.value = "";
-    input.dispatchEvent(new Event("input", { bubbles: true }));
-  });
+  const originalName = "Монета Ёлка 2026";
+  await createSpecimen("Другой предмет", "Другие заметки");
+  await searchFor("елка", [originalName]);
+  await searchFor("южный берег", [originalName]);
+  await searchFor("нет такого предмета", []);
+  await searchFor("", [originalName, "Другой предмет"]);
   logStep("verified search across name (е/ё) and notes");
 
   await browser.$("#backup-button").click();
@@ -543,12 +563,14 @@ try {
     async () =>
       countRows().then(
         async (count) =>
-          count === 1 &&
+          count === 2 &&
           (await browser.$("#record-rows").getText()).includes("Монета Ёлка 2026") &&
           !(await browser.$("#record-rows").getText()).includes("Временная запись"),
       ),
     "Restoring the backup did not return the saved catalog snapshot",
   );
+  await browser.$('button[aria-label="Изменить предмет: Монета Ёлка 2026"]').click();
+  await verifyBothPhotos();
   logStep("restored the backup and verified post-backup changes were replaced");
 
   await browser.deleteSession();
@@ -562,35 +584,22 @@ try {
     async () =>
       countRows().then(
         async (count) =>
-          count === 1 &&
+          count === 2 &&
           (await browser.$("#record-rows").getText()).includes("Монета Ёлка 2026"),
       ),
     "The restored collection and specimen did not persist after restart",
   );
-  await browser.execute((value) => {
-    const input = document.querySelector("#search");
-    if (!(input instanceof HTMLInputElement)) throw new Error("Search input is missing");
-    input.value = value;
-    input.dispatchEvent(new Event("input", { bubbles: true }));
-  }, "елка");
-  await waitUntil(
-    async () => countRows().then((count) => count === 1),
-    "Search did not return the saved record after restart",
-  );
-  await browser.execute(() => {
-    const input = document.querySelector("#search");
-    if (!(input instanceof HTMLInputElement)) throw new Error("Search input is missing");
-    input.value = "";
-    input.dispatchEvent(new Event("input", { bubbles: true }));
-  });
+  await searchFor("елка", [originalName]);
+  await searchFor("южный берег", [originalName]);
+  await searchFor("нет такого предмета", []);
+  await searchFor("", [originalName, "Другой предмет"]);
   await browser.$('button[aria-label="Изменить предмет: Монета Ёлка 2026"]').click();
   assert.equal(await browser.$("#specimen-field-year").getValue(), "2026");
   assert.equal(
     await browser.$("#specimen-field-notes").getValue(),
     "Заметка для поиска: южный берег",
   );
-  assert.equal((await browser.$$("#specimen-dialog .photo-preview-button")).length, 2);
-  await openPhotoViewer();
+  await verifyBothPhotos();
   logStep("restarted the native app and verified records and photos persisted");
   await browser.$("#cancel-specimen").click();
   await waitUntil(

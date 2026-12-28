@@ -86,6 +86,7 @@ app.innerHTML = `
           </div>
           <footer class="list-footer">
             <span id="result-count" aria-live="polite"></span>
+            <button id="show-more" type="button" hidden>Показать ещё</button>
             <span id="save-status" role="status">Изменения сохраняются локально</span>
           </footer>
         </section>
@@ -141,6 +142,7 @@ const emptyState = app.querySelector<HTMLElement>("#empty-state")!;
 const emptyTitle = app.querySelector<HTMLHeadingElement>("#empty-title")!;
 const emptyDescription = app.querySelector<HTMLParagraphElement>("#empty-description")!;
 const resultCount = app.querySelector<HTMLSpanElement>("#result-count")!;
+const showMore = app.querySelector<HTMLButtonElement>("#show-more")!;
 const saveStatus = app.querySelector<HTMLSpanElement>("#save-status")!;
 const globalError = app.querySelector<HTMLParagraphElement>("#global-error")!;
 const collectionDialog = app.querySelector<HTMLDialogElement>("#collection-dialog")!;
@@ -169,6 +171,8 @@ let snapshot: CatalogSnapshot;
 let selectedCollectionId: string | null = null;
 let selectedPresetId = "all";
 let editingSpecimen: Specimen | null = null;
+let savingSpecimen = false;
+let visibleLimit = 250;
 let existingPhotos: PhotoRef[] = [];
 
 function makeElement<K extends keyof HTMLElementTagNameMap>(
@@ -332,7 +336,7 @@ function renderTable(): void {
     "Действия",
   ];
   for (const heading of headings) tableHead.append(makeElement("th", "", heading));
-  const limited = matching.slice(0, 250);
+  const limited = matching.slice(0, visibleLimit);
   for (const specimen of limited) {
     const collection = snapshot.user_data.collections.find(
       (item) => item.id === specimen.collection_id,
@@ -396,18 +400,22 @@ function renderTable(): void {
     emptyDescription.textContent = "Добавьте первый физический экземпляр в каталог.";
     app!.querySelector<HTMLButtonElement>("#empty-add")!.textContent = "Добавить предмет";
   }
-  app!.querySelector<HTMLButtonElement>("#add-specimen")!.disabled = isEmptyCatalog;
+  const addSpecimen = app!.querySelector<HTMLButtonElement>("#add-specimen")!;
+  addSpecimen.disabled = isEmptyCatalog;
+  addSpecimen.classList.toggle("primary", matching.length > 0 || hasSearch);
   app!.querySelector<HTMLButtonElement>("#rename-collection")!.hidden = !selected;
   app!.querySelector<HTMLButtonElement>("#delete-collection")!.hidden = !selected;
   app!.querySelector<HTMLButtonElement>("#delete-collection")!.disabled =
     Boolean(selected && snapshot.user_data.specimens.some((item) => item.collection_id === selected.id));
   resultCount.textContent = `${matching.length.toLocaleString("ru-RU")} из ${snapshot.user_data.specimens.length.toLocaleString("ru-RU")} предметов`;
+  showMore.hidden = limited.length === matching.length;
   app!.querySelector<HTMLParagraphElement>("#page-subtitle")!.textContent = selected
     ? `${selected.name} · ${presetForCollection(selected.id) ? presetLabel(presetForCollection(selected.id)!, snapshot.metahub.default_locale) : ""}`
     : "Монеты, боны и марки — в одном каталоге";
 }
 
 function render(): void {
+  visibleLimit = 250;
   setError(globalError, "");
   renderCollectionNav();
   renderPresetFilters();
@@ -442,7 +450,6 @@ function buildFieldControl(field: MetahubField, value: unknown): HTMLElement {
     input.id = id;
     input.dataset.fieldId = field.id;
     input.checked = value === true;
-    input.required = field.required;
     label.append(input, document.createTextNode(fieldLabel(field, snapshot.metahub.default_locale)));
     wrapper.append(label);
     return wrapper;
@@ -466,7 +473,7 @@ function buildFieldControl(field: MetahubField, value: unknown): HTMLElement {
     if (field.type === "integer") input.step = "1";
     if (field.type === "decimal") input.step = "any";
     if (field.id === "name") input.maxLength = 256;
-    if (field.id === "year") {
+    if (field.id === "year" && field.type === "integer") {
       input.min = "1";
       input.max = "2099";
     }
@@ -477,15 +484,9 @@ function buildFieldControl(field: MetahubField, value: unknown): HTMLElement {
   return wrapper;
 }
 
-function renderPhotoControls(photos: PhotoRef[]): HTMLElement {
+function renderPhotoControls(field: MetahubField, photos: PhotoRef[]): HTMLElement {
   const wrapper = makeElement("div", "field photo-field");
-  const label = makeElement("label", "", fieldLabel({
-    id: "photos",
-    type: "images",
-    labels: { ru: "Фотографии предмета" },
-    required: false,
-    searchable: false,
-  }, snapshot.metahub.default_locale));
+  const label = makeElement("label", "", fieldLabel(field, snapshot.metahub.default_locale));
   label.htmlFor = "new-photos";
   const input = makeElement("input");
   input.type = "file";
@@ -563,7 +564,7 @@ function openSpecimenEditor(specimen: Specimen | null = null): void {
   if (preset) {
     for (const field of preset.fields) {
       if (field.type === "images") {
-        dynamicFields.append(renderPhotoControls(existingPhotos));
+        dynamicFields.append(renderPhotoControls(field, existingPhotos));
       } else {
         dynamicFields.append(buildFieldControl(field, specimen?.values[field.id]));
       }
@@ -589,7 +590,9 @@ function readFormValues(preset: MetahubPreset): Specimen["values"] {
       if (field.required) input.reportValidity();
       continue;
     } else if (field.type === "integer") {
-      values[field.id] = Number.parseInt(input.value, 10);
+      const value = Number(input.value);
+      if (!Number.isSafeInteger(value)) throw new Error(`Введите целое число: «${fieldLabel(field)}»`);
+      values[field.id] = value;
     } else if (field.type === "decimal") {
       values[field.id] = Number(input.value);
     } else {
@@ -601,6 +604,7 @@ function readFormValues(preset: MetahubPreset): Specimen["values"] {
 
 async function submitSpecimen(event: SubmitEvent): Promise<void> {
   event.preventDefault();
+  if (savingSpecimen) return;
   setError(specimenError, "");
   const collectionId = specimenCollection.value;
   const collection = snapshot.user_data.collections.find((item) => item.id === collectionId);
@@ -613,6 +617,10 @@ async function submitSpecimen(event: SubmitEvent): Promise<void> {
   }
   if (!specimenForm.reportValidity()) return;
 
+  const specimenId = editingSpecimen?.id ?? null;
+  savingSpecimen = true;
+  const controls = Array.from(specimenDialog.querySelectorAll<HTMLButtonElement>("button:not(:disabled)"));
+  controls.forEach((button) => { button.disabled = true; });
   setBusy(true, "Сохраняю предмет и фотографии…");
   try {
     const values = readFormValues(preset);
@@ -628,7 +636,7 @@ async function submitSpecimen(event: SubmitEvent): Promise<void> {
     const photos = existingPhotos.filter((photo) => !removals.has(photo.id));
     const photoInput = dynamicFields.querySelector<HTMLInputElement>("[data-photo-input]");
     for (const file of Array.from(photoInput?.files ?? [])) photos.push(await storePhoto(file));
-    await saveSpecimen(editingSpecimen?.id ?? null, collectionId, values, photos);
+    await saveSpecimen(specimenId, collectionId, values, photos);
     snapshot = await getSnapshot();
     closeDialog(specimenDialog, specimenForm);
     editingSpecimen = null;
@@ -638,6 +646,8 @@ async function submitSpecimen(event: SubmitEvent): Promise<void> {
   } catch (error) {
     setError(specimenError, error instanceof Error ? error.message : String(error));
   } finally {
+    savingSpecimen = false;
+    controls.forEach((button) => { button.disabled = false; });
     setBusy(false);
   }
 }
@@ -744,7 +754,9 @@ async function exportBackup(): Promise<void> {
 }
 
 async function importBackup(file: File): Promise<void> {
-  if (!window.confirm("Восстановление заменит текущие коллекции и предметы. Продолжить?")) return;
+  restoreFile.value = "";
+  const replacement = isDesktopRuntime() ? "каталог и активную ревизию метахаба" : "каталог";
+  if (!window.confirm(`Восстановление заменит текущий ${replacement}. Продолжить?`)) return;
   setBusy(true, "Проверяю резервную копию…");
   try {
     snapshot = await restoreBackup(new Uint8Array(await file.arrayBuffer()));
@@ -756,7 +768,6 @@ async function importBackup(file: File): Promise<void> {
     setError(globalError, error instanceof Error ? error.message : String(error));
   } finally {
     setBusy(false);
-    restoreFile.value = "";
   }
 }
 
@@ -841,7 +852,7 @@ function setupEvents(): void {
   app!.querySelector<HTMLButtonElement>("#add-specimen")!.addEventListener("click", () => openSpecimenEditor());
   app!.querySelector<HTMLButtonElement>("#empty-add")!.addEventListener("click", () => {
     if (!snapshot.user_data.collections.length) openCollectionDialog();
-    else if (searchInput.value || selectedPresetId !== "all") {
+    else if (searchInput.value.trim() || selectedPresetId !== "all") {
       searchInput.value = "";
       selectedPresetId = "all";
       render();
@@ -858,9 +869,19 @@ function setupEvents(): void {
   app!.querySelector<HTMLButtonElement>("#close-photo-viewer")!.addEventListener("click", () => photoViewer.close());
   collectionForm.addEventListener("submit", (event) => void submitCollection(event));
   specimenForm.addEventListener("submit", (event) => void submitSpecimen(event));
-  searchInput.addEventListener("input", renderTable);
+  showMore.addEventListener("click", () => {
+    const firstNewRow = recordRows.children.length;
+    visibleLimit += 250;
+    renderTable();
+    recordRows.children[firstNewRow]?.querySelector("button")?.focus();
+  });
+  searchInput.addEventListener("input", () => {
+    visibleLimit = 250;
+    renderTable();
+  });
   presetFilter.addEventListener("change", () => {
     selectedPresetId = presetFilter.value;
+    visibleLimit = 250;
     renderTable();
   });
   restoreFile.addEventListener("change", () => {
@@ -879,14 +900,18 @@ function setupEvents(): void {
     const preset = collection
       ? snapshot.metahub.presets.find((item) => item.id === collection.preset_id)
       : undefined;
+    specimenPresetLabel.textContent = preset ? presetLabel(preset, snapshot.metahub.default_locale) : "";
     dynamicFields.replaceChildren();
     if (preset) {
       for (const field of preset.fields) {
         dynamicFields.append(
-          field.type === "images" ? renderPhotoControls([]) : buildFieldControl(field, undefined),
+          field.type === "images" ? renderPhotoControls(field, []) : buildFieldControl(field, undefined),
         );
       }
     }
+  });
+  specimenDialog.addEventListener("cancel", (event) => {
+    if (savingSpecimen) event.preventDefault();
   });
   specimenDialog.addEventListener("close", () => {
     editingSpecimen = null;

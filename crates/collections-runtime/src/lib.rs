@@ -9,7 +9,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 use universo_distribution_package::{
-    validate_package_archive, ApplicationDescriptor, PackageProfile, ValidatedPackage,
+    validate_application_labels, validate_package_archive, validate_zip_directory_count,
+    ApplicationDescriptor, PackageProfile, APPLICATION_DESCRIPTOR_SCHEMA_VERSION,
+    MAX_METAHUB_BYTES,
 };
 use universo_metahub_contract::{Field, FieldType, MetahubManifest, Preset};
 use zip::write::SimpleFileOptions;
@@ -17,13 +19,18 @@ use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
 pub const USER_DATA_SCHEMA_VERSION: u32 = 1;
 pub const INSTALL_STATE_SCHEMA_VERSION: u32 = 1;
-pub const BACKUP_SCHEMA_VERSION: u32 = 1;
+pub const BACKUP_SCHEMA_VERSION: u32 = 2;
 pub const COLLECTIONS_APPLICATION_ID: &str = "org.universo.collections.desktop";
 pub const MAX_COLLECTION_NAME_CHARS: usize = 128;
 pub const MAX_PHOTO_BYTES: usize = 25 * 1024 * 1024;
 pub const MAX_BACKUP_ARCHIVE_BYTES: usize = 512 * 1024 * 1024;
 pub const MAX_BACKUP_DATA_BYTES: usize = 32 * 1024 * 1024;
-pub const MAX_BACKUP_ENTRIES: usize = 1_002;
+pub const MAX_BACKUP_ENTRIES: usize = 1_003;
+// Reserve space for the manifest and ZIP headers when writing stored entries.
+const MAX_BACKUP_PAYLOAD_BYTES: u64 = (MAX_BACKUP_ARCHIVE_BYTES - 1024 * 1024) as u64;
+const CATALOG_STATE_FILE: &str = "catalog-state.json";
+const BACKUP_DATA_PATH: &str = "data/user-data.json";
+const BACKUP_METAHUB_PATH: &str = "model/metahub.json";
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -141,18 +148,24 @@ impl From<std::io::Error> for RuntimeError {
 
 pub struct CatalogStore {
     root: PathBuf,
+    _profile_lock: File,
     install_state: InstallState,
     metahub: MetahubManifest,
     user_data: UserData,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct StoredCatalog<I = InstallState, D = UserData> {
+    install_state: I,
+    user_data: D,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct BackupManifest {
     backup_schema_version: u32,
-    application_id: String,
-    metahub_id: String,
-    metahub_revision: String,
+    application: ApplicationDescriptor,
     entries: Vec<BackupEntry>,
 }
 
@@ -171,9 +184,23 @@ impl CatalogStore {
         initial_application: ApplicationDescriptor,
     ) -> Result<Self, RuntimeError> {
         let root = root.into();
-        fs::create_dir_all(&root)?;
-        recover_atomic_file(&root.join("install-state.json"))?;
-        recover_atomic_file(&root.join("user-data.json"))?;
+        create_storage_directory(&root)?;
+        let profile_lock = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(root.join("catalog.lock"))?;
+        match profile_lock.try_lock() {
+            Ok(()) => {}
+            Err(std::fs::TryLockError::WouldBlock) => {
+                return Err(RuntimeError::Conflict(
+                    "Каталог уже открыт в другом экземпляре приложения".to_owned(),
+                ));
+            }
+            Err(std::fs::TryLockError::Error(error)) => return Err(error.into()),
+        }
+        let state_path = root.join(CATALOG_STATE_FILE);
+        recover_atomic_file(&state_path)?;
 
         let initial_metahub = MetahubManifest::parse(initial_metahub_json)
             .map_err(|error| RuntimeError::InvalidMetahub(error.to_string()))?;
@@ -187,10 +214,12 @@ impl CatalogStore {
             ));
         }
 
-        let install_path = root.join("install-state.json");
-        let (install_state, metahub) = if install_path.exists() {
-            let bytes = fs::read(&install_path)?;
-            let state: InstallState = serde_json::from_slice(&bytes)
+        let (install_state, metahub, user_data) = if state_path.exists() {
+            let bytes = fs::read(&state_path)?;
+            let StoredCatalog {
+                install_state: state,
+                user_data,
+            }: StoredCatalog = serde_json::from_slice(&bytes)
                 .map_err(|error| RuntimeError::InvalidJson(error.to_string()))?;
             validate_install_state(&state)?;
             let metahub_path = installed_metahub_path(
@@ -237,7 +266,8 @@ impl CatalogStore {
                     "active application references a different metahub revision".to_owned(),
                 ));
             }
-            (state, metahub)
+            validate_user_data(&user_data, &metahub, &root)?;
+            (state, metahub, user_data)
         } else {
             let initial_state = initial_install_state(
                 &root,
@@ -245,25 +275,14 @@ impl CatalogStore {
                 &initial_metahub,
                 initial_application,
             )?;
-            persist_json_atomic(&install_path, &initial_state)?;
-            (initial_state, initial_metahub)
-        };
-
-        let user_data_path = root.join("user-data.json");
-        let user_data = if user_data_path.exists() {
-            let bytes = fs::read(user_data_path)?;
-            let data: UserData = serde_json::from_slice(&bytes)
-                .map_err(|error| RuntimeError::InvalidJson(error.to_string()))?;
-            validate_user_data(&data, &metahub, &root)?;
-            data
-        } else {
-            let data = empty_user_data();
-            persist_json_atomic(&root.join("user-data.json"), &data)?;
-            data
+            let user_data = empty_user_data();
+            persist_catalog(&root, &initial_state, &user_data)?;
+            (initial_state, initial_metahub, user_data)
         };
 
         Ok(Self {
             root,
+            _profile_lock: profile_lock,
             install_state,
             metahub,
             user_data,
@@ -552,7 +571,7 @@ impl CatalogStore {
             validate_compatible_update(&self.metahub, &package.metahub, &self.user_data)?;
         }
 
-        write_immutable_metahub(&self.root, &package, &metahub_sha256)?;
+        write_immutable_metahub(&self.root, &package.metahub, &package.metahub_bytes)?;
         let mut next = self.install_state.clone();
         if !next.metahubs.iter().any(|item| {
             item.id == package.metahub.metahub_id && item.revision == package.metahub.revision
@@ -587,7 +606,7 @@ impl CatalogStore {
             next.active_metahub_revision = package.metahub.revision.clone();
         }
         validate_install_state(&next)?;
-        persist_json_atomic(&self.root.join("install-state.json"), &next)?;
+        persist_catalog(&self.root, &next, &self.user_data)?;
 
         self.install_state = next;
         if is_distribution {
@@ -602,52 +621,18 @@ impl CatalogStore {
     }
 
     pub fn create_backup(&self) -> Result<Vec<u8>, RuntimeError> {
-        let user_data_bytes = serde_json::to_vec(&self.user_data)
-            .map_err(|error| RuntimeError::InvalidJson(error.to_string()))?;
-        if user_data_bytes.len() > MAX_BACKUP_DATA_BYTES {
-            return Err(RuntimeError::InvalidBackup(format!(
-                "user data exceeds the {MAX_BACKUP_DATA_BYTES}-byte limit"
-            )));
-        }
-        let mut payload_bytes = user_data_bytes.len();
-        let mut payloads = vec![("data/user-data.json".to_owned(), user_data_bytes)];
-        let photo_ids = referenced_photo_ids(&self.user_data);
-        if photo_ids.len() + 1 > MAX_BACKUP_ENTRIES - 1 {
-            return Err(RuntimeError::InvalidBackup(
-                "backup contains too many media files".to_owned(),
-            ));
-        }
-        for id in photo_ids {
-            let bytes = self.read_photo(&id)?;
-            if bytes.len() > MAX_PHOTO_BYTES {
-                return Err(RuntimeError::InvalidBackup(format!(
-                    "photo `{id}` exceeds the per-photo size limit"
-                )));
-            }
-            payload_bytes = payload_bytes.checked_add(bytes.len()).ok_or_else(|| {
-                RuntimeError::InvalidBackup("backup size calculation overflowed".to_owned())
-            })?;
-            if payload_bytes > MAX_BACKUP_ARCHIVE_BYTES {
-                return Err(RuntimeError::InvalidBackup(format!(
-                    "backup payload exceeds the {MAX_BACKUP_ARCHIVE_BYTES}-byte limit"
-                )));
-            }
-            payloads.push((format!("media/{id}"), bytes));
-        }
-
+        let entries = backup_entries(&self.root, &self.install_state, &self.user_data)?;
+        let application = self
+            .install_state
+            .applications
+            .iter()
+            .find(|app| app.id == self.install_state.active_application_id)
+            .expect("validated active application")
+            .clone();
         let manifest = BackupManifest {
             backup_schema_version: BACKUP_SCHEMA_VERSION,
-            application_id: self.install_state.active_application_id.clone(),
-            metahub_id: self.install_state.active_metahub_id.clone(),
-            metahub_revision: self.install_state.active_metahub_revision.clone(),
-            entries: payloads
-                .iter()
-                .map(|(path, bytes)| BackupEntry {
-                    path: path.clone(),
-                    size_bytes: bytes.len() as u64,
-                    sha256: sha256_hex(bytes),
-                })
-                .collect(),
+            application,
+            entries,
         };
         let manifest_bytes = serde_json::to_vec(&manifest)
             .map_err(|error| RuntimeError::InvalidBackup(error.to_string()))?;
@@ -655,8 +640,27 @@ impl CatalogStore {
         let mut writer = ZipWriter::new(cursor);
         let options = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
         write_zip_entry(&mut writer, "manifest.json", &manifest_bytes, options)?;
-        for (path, bytes) in payloads {
-            write_zip_entry(&mut writer, &path, &bytes, options)?;
+        for entry in &manifest.entries {
+            let bytes = match entry.path.as_str() {
+                BACKUP_DATA_PATH => serde_json::to_vec(&self.user_data)
+                    .map_err(|error| RuntimeError::InvalidJson(error.to_string()))?,
+                BACKUP_METAHUB_PATH => fs::read(installed_metahub_path(
+                    &self.root,
+                    &self.metahub.metahub_id,
+                    &self.metahub.revision,
+                ))?,
+                path => fs::read(media_path(
+                    &self.root,
+                    path.strip_prefix("media/").expect("media entry"),
+                )?)?,
+            };
+            if bytes.len() as u64 != entry.size_bytes || sha256_hex(&bytes) != entry.sha256 {
+                return Err(RuntimeError::InvalidBackup(format!(
+                    "entry `{}` changed or is corrupted",
+                    entry.path
+                )));
+            }
+            write_zip_entry(&mut writer, &entry.path, &bytes, options)?;
         }
         let archive = writer
             .finish()
@@ -674,33 +678,145 @@ impl CatalogStore {
         &mut self,
         archive_bytes: &[u8],
     ) -> Result<CatalogSnapshot, RuntimeError> {
-        let restored = validate_backup_archive(archive_bytes, &self.install_state, &self.metahub)?;
-        for (id, bytes) in &restored.media {
-            let path = media_path(&self.root, id)?;
+        let restored = validate_backup_archive(archive_bytes)?;
+        let mut next = self.install_state.clone();
+        let model = InstalledMetahub {
+            id: restored.metahub.metahub_id.clone(),
+            revision: restored.metahub.revision.clone(),
+            sha256: sha256_hex(&restored.metahub_bytes),
+        };
+        if let Some(registered) = next
+            .metahubs
+            .iter()
+            .find(|item| item.id == model.id && item.revision == model.revision)
+        {
+            if registered.sha256 != model.sha256 {
+                return Err(RuntimeError::Conflict(
+                    "backup metahub differs from the registered immutable revision".to_owned(),
+                ));
+            }
+        } else {
+            next.metahubs.push(model);
+        }
+        let application = next
+            .applications
+            .iter_mut()
+            .find(|app| app.id == restored.application.id)
+            .expect("validated Collections application");
+        *application = restored.application;
+        next.active_metahub_id = restored.metahub.metahub_id.clone();
+        next.active_metahub_revision = restored.metahub.revision.clone();
+        validate_install_state(&next)?;
+        write_immutable_metahub(&self.root, &restored.metahub, &restored.metahub_bytes)?;
+        for (id, bytes) in restored.media {
+            let path = media_path(&self.root, &id)?;
             if path.exists() {
                 let existing = fs::read(&path)?;
-                if sha256_hex(&existing) != *id {
+                if sha256_hex(&existing) != id {
                     return Err(RuntimeError::Conflict(
                         "existing media content does not match its content ID".to_owned(),
                     ));
                 }
             } else {
-                write_new_file(&path, bytes)?;
+                write_new_file(&path, &bytes)?;
             }
         }
-        self.commit_user_data(restored.user_data)?;
+        backup_entries(&self.root, &next, &restored.user_data)?;
+        persist_catalog(&self.root, &next, &restored.user_data)?;
+        self.install_state = next;
+        self.metahub = restored.metahub;
+        self.user_data = restored.user_data;
         Ok(self.snapshot())
     }
 
     fn commit_user_data(&mut self, next: UserData) -> Result<(), RuntimeError> {
+        backup_entries(&self.root, &self.install_state, &next)?;
         validate_user_data(&next, &self.metahub, &self.root)?;
-        persist_json_atomic(&self.root.join("user-data.json"), &next)?;
+        persist_catalog(&self.root, &self.install_state, &next)?;
         self.user_data = next;
         Ok(())
     }
 }
 
+fn backup_entries(
+    root: &Path,
+    state: &InstallState,
+    data: &UserData,
+) -> Result<Vec<BackupEntry>, RuntimeError> {
+    let data_bytes =
+        serde_json::to_vec(data).map_err(|error| RuntimeError::InvalidJson(error.to_string()))?;
+    let ids = referenced_photo_ids(data);
+    if data_bytes.len() > MAX_BACKUP_DATA_BYTES || ids.len() + 3 > MAX_BACKUP_ENTRIES {
+        return Err(RuntimeError::InvalidInput(
+            "Достигнут лимит данных или фотографий резервной копии".to_owned(),
+        ));
+    }
+    let model = state
+        .metahubs
+        .iter()
+        .find(|model| {
+            model.id == state.active_metahub_id && model.revision == state.active_metahub_revision
+        })
+        .expect("validated active metahub");
+    let model_size = fs::metadata(installed_metahub_path(root, &model.id, &model.revision))?.len();
+    if model_size == 0 || model_size > MAX_METAHUB_BYTES as u64 {
+        return Err(RuntimeError::InvalidJson(
+            "installed metahub exceeds its size limit".to_owned(),
+        ));
+    }
+    let mut total = (data_bytes.len() + MAX_METAHUB_BYTES) as u64;
+    let mut entries = vec![
+        BackupEntry {
+            path: BACKUP_DATA_PATH.to_owned(),
+            size_bytes: data_bytes.len() as u64,
+            sha256: sha256_hex(&data_bytes),
+        },
+        BackupEntry {
+            path: BACKUP_METAHUB_PATH.to_owned(),
+            size_bytes: model_size,
+            sha256: model.sha256.clone(),
+        },
+    ];
+    for id in ids {
+        let size = fs::metadata(media_path(root, &id)?)?.len();
+        if size == 0 || size > MAX_PHOTO_BYTES as u64 {
+            return Err(RuntimeError::InvalidInput(format!(
+                "photo `{id}` has an invalid size"
+            )));
+        }
+        total += size;
+        if total > MAX_BACKUP_PAYLOAD_BYTES {
+            return Err(RuntimeError::InvalidInput(
+                "Достигнут лимит размера резервной копии".to_owned(),
+            ));
+        }
+        entries.push(BackupEntry {
+            path: format!("media/{id}"),
+            size_bytes: size,
+            sha256: id,
+        });
+    }
+    Ok(entries)
+}
+
+fn persist_catalog(
+    root: &Path,
+    install_state: &InstallState,
+    user_data: &UserData,
+) -> Result<(), RuntimeError> {
+    persist_json_atomic(
+        &root.join(CATALOG_STATE_FILE),
+        &StoredCatalog {
+            install_state,
+            user_data,
+        },
+    )
+}
+
 struct RestoredBackup {
+    application: ApplicationDescriptor,
+    metahub: MetahubManifest,
+    metahub_bytes: Vec<u8>,
     user_data: UserData,
     media: BTreeMap<String, Vec<u8>>,
 }
@@ -801,69 +917,13 @@ fn validate_user_data(
     metahub: &MetahubManifest,
     root: &Path,
 ) -> Result<(), RuntimeError> {
-    if data.schema_version != USER_DATA_SCHEMA_VERSION {
-        return Err(RuntimeError::InvalidJson(format!(
-            "unsupported user-data schema version {}",
-            data.schema_version
-        )));
-    }
-    let mut collection_ids = BTreeSet::new();
-    for collection in &data.collections {
-        if collection.id.is_empty()
-            || !collection_ids.insert(collection.id.as_str())
-            || collection.name.trim().is_empty()
-            || collection.name.chars().count() > MAX_COLLECTION_NAME_CHARS
-        {
-            return Err(RuntimeError::InvalidJson(
-                "collection identity or name is invalid".to_owned(),
-            ));
-        }
-        preset(metahub, &collection.preset_id)?;
-    }
-    let mut specimen_ids = BTreeSet::new();
-    for specimen in &data.specimens {
-        if specimen.id.is_empty() || !specimen_ids.insert(specimen.id.as_str()) {
-            return Err(RuntimeError::InvalidJson(
-                "specimen identity is empty or duplicated".to_owned(),
-            ));
-        }
-        let collection = data
-            .collections
-            .iter()
-            .find(|collection| collection.id == specimen.collection_id)
-            .ok_or_else(|| {
-                RuntimeError::InvalidJson(format!(
-                    "specimen `{}` references a missing collection",
-                    specimen.id
-                ))
-            })?;
-        if collection.preset_id != specimen.preset_id {
+    validate_user_data_without_files(data, metahub)?;
+    for id in referenced_photo_ids(data) {
+        let bytes = fs::read(media_path(root, &id)?)?;
+        if sha256_hex(&bytes) != id {
             return Err(RuntimeError::InvalidJson(format!(
-                "specimen `{}` preset does not match its collection",
-                specimen.id
+                "photo `{id}` is corrupted"
             )));
-        }
-        validate_specimen_values(
-            preset(metahub, &specimen.preset_id)?,
-            &specimen.values,
-            &specimen.photos,
-        )?;
-        validate_photo_refs(&specimen.photos)?;
-        for photo in &specimen.photos {
-            let path = media_path(root, &photo.id)?;
-            if !path.is_file() {
-                return Err(RuntimeError::InvalidJson(format!(
-                    "specimen `{}` references missing photo `{}`",
-                    specimen.id, photo.id
-                )));
-            }
-            let bytes = fs::read(path)?;
-            if sha256_hex(&bytes) != photo.id {
-                return Err(RuntimeError::InvalidJson(format!(
-                    "specimen `{}` references corrupted photo `{}`",
-                    specimen.id, photo.id
-                )));
-            }
         }
     }
     Ok(())
@@ -949,6 +1009,7 @@ fn validate_specimen_values(
                 )));
             }
             if field.id == "year"
+                && field.field_type == FieldType::Integer
                 && !value
                     .as_i64()
                     .or_else(|| value.as_u64().and_then(|year| i64::try_from(year).ok()))
@@ -1070,11 +1131,7 @@ fn validate_compatible_update(
     Ok(())
 }
 
-fn validate_backup_archive(
-    archive_bytes: &[u8],
-    install_state: &InstallState,
-    metahub: &MetahubManifest,
-) -> Result<RestoredBackup, RuntimeError> {
+fn validate_backup_archive(archive_bytes: &[u8]) -> Result<RestoredBackup, RuntimeError> {
     if archive_bytes.len() > MAX_BACKUP_ARCHIVE_BYTES {
         return Err(RuntimeError::InvalidBackup(format!(
             "archive exceeds the {MAX_BACKUP_ARCHIVE_BYTES}-byte limit"
@@ -1082,11 +1139,17 @@ fn validate_backup_archive(
     }
     let mut archive = ZipArchive::new(Cursor::new(archive_bytes))
         .map_err(|error| RuntimeError::InvalidBackup(error.to_string()))?;
-    if archive.len() < 2 || archive.len() > MAX_BACKUP_ENTRIES {
+    if archive.len() < 3 || archive.len() > MAX_BACKUP_ENTRIES {
         return Err(RuntimeError::InvalidBackup(
             "archive has an unsupported entry count".to_owned(),
         ));
     }
+    validate_zip_directory_count(
+        archive_bytes,
+        archive.central_directory_start(),
+        archive.len(),
+    )
+    .map_err(|error| RuntimeError::InvalidBackup(error.to_string()))?;
     let manifest_bytes = read_exact_zip_entry(&mut archive, 0, "manifest.json", 256 * 1024)?;
     let manifest: BackupManifest = serde_json::from_slice(&manifest_bytes)
         .map_err(|error| RuntimeError::InvalidBackup(error.to_string()))?;
@@ -1096,15 +1159,6 @@ fn validate_backup_archive(
             manifest.backup_schema_version
         )));
     }
-    if manifest.application_id != install_state.active_application_id
-        || manifest.metahub_id != metahub.metahub_id
-        || manifest.metahub_revision != metahub.revision
-    {
-        return Err(RuntimeError::InvalidBackup(
-            "backup application or metahub revision does not match the installed runtime"
-                .to_owned(),
-        ));
-    }
     if manifest.entries.len() != archive.len() - 1 {
         return Err(RuntimeError::InvalidBackup(
             "backup manifest does not describe every ZIP entry".to_owned(),
@@ -1112,7 +1166,11 @@ fn validate_backup_archive(
     }
 
     let mut entry_by_path = BTreeMap::new();
+    let mut remaining = MAX_BACKUP_PAYLOAD_BYTES;
     for entry in &manifest.entries {
+        remaining = remaining.checked_sub(entry.size_bytes).ok_or_else(|| {
+            RuntimeError::InvalidBackup("backup exceeds the total unpacked size limit".to_owned())
+        })?;
         if !is_safe_relative_path(&entry.path)
             || !is_lower_hex_digest(&entry.sha256)
             || entry.size_bytes == 0
@@ -1127,13 +1185,34 @@ fn validate_backup_archive(
             ));
         }
     }
-    if !entry_by_path.contains_key("data/user-data.json") {
+    let model_entry = entry_by_path
+        .get(BACKUP_METAHUB_PATH)
+        .ok_or_else(|| RuntimeError::InvalidBackup("backup is missing its metahub".to_owned()))?;
+    if model_entry.size_bytes.saturating_add(remaining) < MAX_METAHUB_BYTES as u64 {
         return Err(RuntimeError::InvalidBackup(
-            "backup is missing user data".to_owned(),
+            "backup exceeds the total catalog size limit".to_owned(),
         ));
     }
-
-    let data_entry = entry_by_path["data/user-data.json"];
+    let metahub_bytes = read_entry_at_path(&mut archive, model_entry, MAX_METAHUB_BYTES)?;
+    let document = std::str::from_utf8(&metahub_bytes)
+        .map_err(|error| RuntimeError::InvalidBackup(error.to_string()))?;
+    let metahub = MetahubManifest::parse(document)
+        .map_err(|error| RuntimeError::InvalidBackup(error.to_string()))?;
+    let application = manifest.application;
+    if application.schema_version != APPLICATION_DESCRIPTOR_SCHEMA_VERSION
+        || application.id != COLLECTIONS_APPLICATION_ID
+        || application.metahub_id != metahub.metahub_id
+        || application.metahub_revision != metahub.revision
+    {
+        return Err(RuntimeError::InvalidBackup(
+            "backup application does not match its metahub".to_owned(),
+        ));
+    }
+    validate_application_labels(&application, &metahub)
+        .map_err(|error| RuntimeError::InvalidBackup(error.to_string()))?;
+    let data_entry = entry_by_path
+        .get(BACKUP_DATA_PATH)
+        .ok_or_else(|| RuntimeError::InvalidBackup("backup is missing user data".to_owned()))?;
     if data_entry.size_bytes > MAX_BACKUP_DATA_BYTES as u64 {
         return Err(RuntimeError::InvalidBackup(
             "backup user data exceeds its size limit".to_owned(),
@@ -1142,8 +1221,15 @@ fn validate_backup_archive(
     let data_bytes = read_entry_at_path(&mut archive, data_entry, MAX_BACKUP_DATA_BYTES)?;
     let user_data: UserData = serde_json::from_slice(&data_bytes)
         .map_err(|error| RuntimeError::InvalidBackup(error.to_string()))?;
+    validate_user_data_without_files(&user_data, &metahub)
+        .map_err(|error| RuntimeError::InvalidBackup(error.to_string()))?;
 
     let referenced_ids = referenced_photo_ids(&user_data);
+    if entry_by_path.len() != referenced_ids.len() + 2 {
+        return Err(RuntimeError::InvalidBackup(
+            "backup contains undeclared or unreferenced files".to_owned(),
+        ));
+    }
     let mut media = BTreeMap::new();
     for photo_id in referenced_ids {
         let path = format!("media/{photo_id}");
@@ -1156,20 +1242,20 @@ fn validate_backup_archive(
             )));
         }
         let bytes = read_entry_at_path(&mut archive, entry, MAX_PHOTO_BYTES)?;
-        if sha256_hex(&bytes) != photo_id {
+        if entry.sha256 != photo_id {
             return Err(RuntimeError::InvalidBackup(format!(
                 "photo `{photo_id}` does not match its content ID"
             )));
         }
         media.insert(photo_id, bytes);
     }
-    if entry_by_path.len() != media.len() + 1 {
-        return Err(RuntimeError::InvalidBackup(
-            "backup contains undeclared or unreferenced files".to_owned(),
-        ));
-    }
-    validate_user_data_without_files(&user_data, metahub)?;
-    Ok(RestoredBackup { user_data, media })
+    Ok(RestoredBackup {
+        application,
+        metahub,
+        metahub_bytes,
+        user_data,
+        media,
+    })
 }
 
 fn validate_user_data_without_files(
@@ -1181,10 +1267,12 @@ fn validate_user_data_without_files(
             "backup has an unsupported user-data schema version".to_owned(),
         ));
     }
-    let mut collection_ids = BTreeSet::new();
+    let mut collection_ids = BTreeMap::new();
     for collection in &data.collections {
         if collection.id.is_empty()
-            || !collection_ids.insert(collection.id.as_str())
+            || collection_ids
+                .insert(collection.id.as_str(), collection)
+                .is_some()
             || collection.name.trim().is_empty()
             || collection.name.chars().count() > MAX_COLLECTION_NAME_CHARS
         {
@@ -1201,10 +1289,8 @@ fn validate_user_data_without_files(
                 "backup specimen identity is empty or duplicated".to_owned(),
             ));
         }
-        let collection = data
-            .collections
-            .iter()
-            .find(|collection| collection.id == specimen.collection_id)
+        let collection = collection_ids
+            .get(specimen.collection_id.as_str())
             .ok_or_else(|| {
                 RuntimeError::InvalidBackup(format!(
                     "specimen `{}` references a missing collection",
@@ -1276,8 +1362,14 @@ fn read_entry_at_path<R: Read + Seek>(
                 descriptor.path
             )));
         }
+        if file.size() != descriptor.size_bytes {
+            return Err(RuntimeError::InvalidBackup(format!(
+                "entry `{}` has a size mismatch",
+                descriptor.path
+            )));
+        }
         let mut bytes = Vec::with_capacity(descriptor.size_bytes as usize);
-        file.take(max_bytes as u64 + 1)
+        file.take(descriptor.size_bytes + 1)
             .read_to_end(&mut bytes)
             .map_err(|error| RuntimeError::InvalidBackup(error.to_string()))?;
         if bytes.len() > max_bytes || bytes.len() as u64 != descriptor.size_bytes {
@@ -1337,9 +1429,17 @@ fn referenced_photo_ids(data: &UserData) -> BTreeSet<String> {
 }
 
 fn installed_metahub_path(root: &Path, id: &str, revision: &str) -> PathBuf {
+    // Encode contract tokens as filesystem components independent of Windows
+    // case folding, reserved names, and special components such as `..`.
+    let encode = |token: &str| {
+        token
+            .bytes()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>()
+    };
     root.join("metahubs")
-        .join(id)
-        .join(revision)
+        .join(encode(id))
+        .join(encode(revision))
         .join("metahub.json")
 }
 
@@ -1354,25 +1454,52 @@ fn media_path(root: &Path, id: &str) -> Result<PathBuf, RuntimeError> {
 
 fn write_immutable_metahub(
     root: &Path,
-    package: &ValidatedPackage,
-    expected_sha256: &str,
+    metahub: &MetahubManifest,
+    bytes: &[u8],
 ) -> Result<(), RuntimeError> {
-    let path = installed_metahub_path(root, &package.metahub.metahub_id, &package.metahub.revision);
+    let path = installed_metahub_path(root, &metahub.metahub_id, &metahub.revision);
     if path.exists() {
         let existing = fs::read(path)?;
-        if sha256_hex(&existing) != expected_sha256 {
+        if existing != bytes {
             return Err(RuntimeError::Conflict(
                 "immutable metahub revision already exists with different contents".to_owned(),
             ));
         }
         return Ok(());
     }
-    write_new_file(&path, &package.metahub_bytes)
+    write_new_file(&path, bytes)
+}
+
+fn sync_parent(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    if let Some(parent) = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        File::open(parent)?.sync_all()?;
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
+}
+
+fn create_storage_directory(path: &Path) -> std::io::Result<()> {
+    if path.is_dir() || path.as_os_str().is_empty() {
+        return Ok(());
+    }
+    if let Some(parent) = path.parent() {
+        create_storage_directory(parent)?;
+    }
+    match fs::create_dir(path) {
+        Ok(()) => sync_parent(path),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists && path.is_dir() => Ok(()),
+        Err(error) => Err(error),
+    }
 }
 
 fn write_new_file(path: &Path, bytes: &[u8]) -> Result<(), RuntimeError> {
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
+        create_storage_directory(parent)?;
     }
     let temp_path = path.with_extension(format!(
         "{}.stage-{}-{}",
@@ -1386,11 +1513,10 @@ fn write_new_file(path: &Path, bytes: &[u8]) -> Result<(), RuntimeError> {
         .write(true)
         .create_new(true)
         .open(&temp_path)?;
-    file.write_all(bytes)?;
-    file.sync_all()?;
+    let written = file.write_all(bytes).and_then(|()| file.sync_all());
     drop(file);
-    match fs::rename(&temp_path, path) {
-        Ok(()) => Ok(()),
+    match written.and_then(|()| fs::rename(&temp_path, path)) {
+        Ok(()) => Ok(sync_parent(path)?),
         Err(error) => {
             let _ = fs::remove_file(&temp_path);
             Err(RuntimeError::Io(error))
@@ -1417,12 +1543,21 @@ fn persist_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<(), Runti
         }
         fs::rename(path, &previous)?;
     }
-    if let Err(error) = fs::rename(&next, path) {
+    if let Err(error) = sync_parent(path).and_then(|()| fs::rename(&next, path)) {
         if previous.exists() && !path.exists() {
             let _ = fs::rename(&previous, path);
         }
         let _ = fs::remove_file(&next);
         return Err(RuntimeError::Io(error));
+    }
+    if let Err(error) = sync_parent(path) {
+        if previous.exists() {
+            let _ = fs::rename(&previous, path);
+        } else {
+            let _ = fs::remove_file(path);
+        }
+        let _ = sync_parent(path);
+        return Err(error.into());
     }
     if previous.exists() {
         let _ = fs::remove_file(previous);
@@ -1448,7 +1583,7 @@ fn recover_atomic_file(path: &Path) -> Result<(), RuntimeError> {
     if next.exists() {
         fs::remove_file(next)?;
     }
-    Ok(())
+    Ok(sync_parent(path)?)
 }
 
 fn sibling_path(path: &Path, suffix: &str) -> PathBuf {
@@ -1687,6 +1822,55 @@ mod tests {
     }
 
     #[test]
+    fn refuses_a_second_profile_owner_until_the_first_closes() {
+        let directory = TestDirectory::new();
+        let mut first = open_store(&directory);
+        first.add_collection("Монеты", "coins").unwrap();
+        assert!(matches!(
+            CatalogStore::open(&directory.0, METAHUB_DOCUMENT, application()),
+            Err(RuntimeError::Conflict(_))
+        ));
+        drop(first);
+        assert_eq!(
+            open_store(&directory)
+                .snapshot()
+                .user_data
+                .collections
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn refuses_a_save_that_would_make_the_catalog_too_large_to_back_up() {
+        let directory = TestDirectory::new();
+        let mut store = open_store(&directory);
+        let collection = store.add_collection("Монеты", "coins").unwrap();
+        let photos = (0..21)
+            .map(|index| {
+                let id = format!("{index:064x}");
+                let path = media_path(&directory.0, &id).unwrap();
+                fs::create_dir_all(path.parent().unwrap()).unwrap();
+                File::create(path)
+                    .unwrap()
+                    .set_len(MAX_PHOTO_BYTES as u64)
+                    .unwrap();
+                PhotoRef {
+                    id,
+                    name: format!("{index}.png"),
+                    mime_type: "image/png".to_owned(),
+                }
+            })
+            .collect();
+        let before = store.snapshot();
+        let error = store
+            .save_specimen(None, &collection.id, default_values("Монета"), photos)
+            .unwrap_err();
+        assert!(error.to_string().contains("лимит размера резервной копии"));
+        assert_eq!(store.snapshot(), before);
+    }
+
+    #[test]
     fn copies_and_reads_photo_content_by_digest() {
         let directory = TestDirectory::new();
         let store = open_store(&directory);
@@ -1752,16 +1936,58 @@ mod tests {
                 vec![photo.clone()],
             )
             .unwrap();
+        let mut document: Value = serde_json::from_str(METAHUB_DOCUMENT).unwrap();
+        document["revision"] = Value::from("1.1.0");
+        let package = package_archive(
+            &document.to_string(),
+            PackageProfile::Distribution,
+            "collections",
+            "1.1.0",
+        );
+        original.install_package(&package).unwrap();
         let backup = original.create_backup().unwrap();
 
         let mut restored = open_store(&backup_path);
         restored.restore_backup(&backup).unwrap();
 
         assert_eq!(restored.snapshot().user_data, original.snapshot().user_data);
+        assert_eq!(restored.snapshot().metahub, original.snapshot().metahub);
         assert_eq!(
             restored.read_photo(&photo.id).unwrap(),
             b"backup photo bytes"
         );
+        document["revision"] = Value::from("1.2.0");
+        let advanced = package_archive(
+            &document.to_string(),
+            PackageProfile::Distribution,
+            "collections",
+            "1.2.0",
+        );
+        restored.install_package(&advanced).unwrap();
+        restored.restore_backup(&backup).unwrap();
+        drop(restored);
+        assert_eq!(
+            open_store(&backup_path).snapshot().metahub,
+            original.snapshot().metahub
+        );
+
+        let conflict = TestDirectory::new();
+        let mut conflicting_store = open_store(&conflict);
+        document["revision"] = Value::from("1.1.0");
+        document["presets"][0]["labels"]["ru"] = Value::from("Другой ярлык");
+        let different = package_archive(
+            &document.to_string(),
+            PackageProfile::Distribution,
+            "collections",
+            "1.1.0",
+        );
+        conflicting_store.install_package(&different).unwrap();
+        let before = conflicting_store.snapshot();
+        assert!(matches!(
+            conflicting_store.restore_backup(&backup),
+            Err(RuntimeError::Conflict(_))
+        ));
+        assert_eq!(conflicting_store.snapshot(), before);
     }
 
     #[test]

@@ -141,8 +141,9 @@ fn save_backup(app: tauri::AppHandle, state: State<'_, RuntimeState>) -> Result<
     let destination = download_dir.join(&file_name);
     let temporary = download_dir.join(format!(".{file_name}.tmp"));
 
-    std::fs::write(&temporary, bytes).map_err(|error| error.to_string())?;
-    if let Err(error) = std::fs::rename(&temporary, &destination) {
+    if let Err(error) =
+        std::fs::write(&temporary, bytes).and_then(|()| std::fs::rename(&temporary, &destination))
+    {
         let _ = std::fs::remove_file(&temporary);
         return Err(error.to_string());
     }
@@ -152,14 +153,17 @@ fn save_backup(app: tauri::AppHandle, state: State<'_, RuntimeState>) -> Result<
 
 #[tauri::command]
 fn restore_backup(
-    bytes: Vec<u8>,
+    request: tauri::ipc::Request<'_>,
     state: State<'_, RuntimeState>,
 ) -> Result<CatalogSnapshot, String> {
+    let tauri::ipc::InvokeBody::Raw(bytes) = request.body() else {
+        return Err("Не удалось прочитать файл резервной копии".to_owned());
+    };
     state
         .0
         .lock()
         .map_err(|_| "Локальное хранилище занято после внутренней ошибки".to_owned())?
-        .restore_backup(&bytes)
+        .restore_backup(bytes)
         .map_err(|error| error.to_string())
 }
 

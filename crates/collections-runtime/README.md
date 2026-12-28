@@ -8,7 +8,7 @@ The host provides the per-user app-data directory and the initial built-in metah
 let store = CatalogStore::open(data_dir, metahub_json, application_descriptor)?;
 ```
 
-The runtime uses a JSON snapshot behind an atomic-replacement/recovery boundary. This is the MVP storage adapter, not an ORM or a final cross-database contract.
+The runtime holds an exclusive profile lock while open. `catalog-state.json` commits installation metadata and user records together; immutable metahubs and photos remain separate files. The portable `.upbackup` v2 contains the active metahub, application descriptor, records and referenced photos. Restore can activate the backed-up revision on a clean profile or an advanced profile and rejects differing content under an already registered revision. Earlier development profiles and v1 backups have no migration path.
 
 Run its focused tests:
 
